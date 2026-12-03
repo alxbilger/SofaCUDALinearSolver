@@ -27,6 +27,7 @@
 #include <sofa/component/linearsolver/iterative/MatrixLinearSolver.h>
 #include <sofa/simulation/MechanicalVisitor.h>
 #include <sofa/helper/OptionsGroup.h>
+#include <SofaCUDALinearSolver/JMInvJtMultiRHS.h>
 #include <cusolverSp.h>
 #include <cusolverSp_LOWLEVEL_PREVIEW.h>
 
@@ -44,10 +45,16 @@ public:
     typedef TVector Vector;
     typedef typename Matrix::Real Real;
     typedef sofa::component::linearsolver::MatrixLinearSolver<TMatrix,TVector> Inherit;
+    using JMatrixType = typename Inherit::JMatrixType;
+    using ResMatrixType = typename Inherit::ResMatrixType;
 
+    void init() override;
     void solve (Matrix& M, Vector& x, Vector& b) override;
     void invert(Matrix& M) override;
     void solve_impl(int n, Real* b, Real* x);
+
+    /// result += fact * J * A^-1 * J^T, solving all the non-empty rows of J as a batch of right-hand sides
+    bool addJMInvJtLocal(Matrix* M, ResMatrixType* result, const JMatrixType* J, SReal fact) override;
 
 private:
 
@@ -117,6 +124,17 @@ private:
     void symbolicFactorization();
 
     sofa::linearalgebra::CompressedRowSparseMatrix<Real> m_filteredMatrix;
+
+    /// Filter keeping all the entries of a matrix, so that the pattern only depends on the block pattern
+    static bool keepAllEntries(sofa::SignedIndex, sofa::SignedIndex, Real&, const Real) { return true; }
+
+    // Multi right-hand side solves for addJMInvJtLocal
+    sofacudalinearsolver::JMInvJtMultiRHS<Real> m_jmInvJt;
+    sofa::type::vector<int> m_inversePerm;
+    sofacudalinearsolver::PinnedHostBuffer<Real> m_hostRHS;
+    sofacudalinearsolver::PinnedHostBuffer<Real> m_hostSolution;
+    sofacudalinearsolver::DeviceBuffer<Real> m_deviceRHS;
+    sofacudalinearsolver::DeviceBuffer<Real> m_deviceSolution;
 
 };
 // compare the shape of 2 matrices given in csr format, return true if the matrices don't have the same shape

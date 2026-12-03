@@ -26,6 +26,7 @@
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <map>
+#include <mutex>
 #include <string>
 #include <sofa/helper/logging/Messaging.h>
 
@@ -84,6 +85,23 @@ inline void __checksolver( cusolverStatus_t status, const char *file, const int 
 
 namespace SofaCUDALinearSolver
 {
+    /**
+     * Mutex serializing the GPU work (factorizations and solves) of all the solver instances.
+     *
+     * Several solvers can be called concurrently from different threads (e.g. FreeMotionAnimationLoop
+     * with parallelODESolving). Running several analysis phases concurrently was observed to hang the
+     * GPU (host threads spinning forever in the synchronization). cuDSS documents that the analysis
+     * phase must not run concurrently, while factorizations and solves are asynchronous and can run
+     * concurrently on different streams: CUDASparseCholeskySolverCUDSS only locks this mutex for
+     * the analysis and device (re)allocations. CUDASparseCholeskySolver (cusolverSp) locks it for all
+     * its GPU work. The host-side work (matrix copy, right-hand sides, ...) stays parallel.
+     */
+    inline std::mutex& gpuMutex()
+    {
+        static std::mutex mutex;
+        return mutex;
+    }
+
     inline bool cudaInit()
     {
         int device_count;

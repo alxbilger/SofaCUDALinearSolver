@@ -91,6 +91,18 @@ CUDASparseCholeskySolver<TMatrix,TVector>::CUDASparseCholeskySolver()
 }
 
 template<class TMatrix , class TVector>
+void CUDASparseCholeskySolver<TMatrix,TVector>::init()
+{
+    Inherit1::init();
+
+    if (this->d_parallelInverseProduct.getValue())
+    {
+        msg_warning() << "parallelInverseProduct is ignored: the product J*A^-1*J^T is computed "
+                         "by solving all the right-hand sides as a batch";
+    }
+}
+
+template<class TMatrix , class TVector>
 CUDASparseCholeskySolver<TMatrix,TVector>::~CUDASparseCholeskySolver()
 {
     previous_RowPtr.clear();
@@ -218,9 +230,13 @@ void CUDASparseCholeskySolver<TMatrix,TVector>:: invert(Matrix& M)
 {
     sofa::helper::ScopedAdvancedTimer invertTimer("invert");
 
+    // Copy matrix data, keeping all the entries of the assembled blocks (including exact zeros).
+    // Filtering the zeros out makes the scalar pattern change whenever an entry of a block
+    // becomes zero or non-zero (e.g. corotational elements leaving their rest orientation),
+    // which triggers a new permutation and symbolic factorization.
     {
         sofa::helper::ScopedAdvancedTimer copyTimer("copyMatrixData");
-        m_filteredMatrix.copyNonZeros(M);
+        m_filteredMatrix.filterValues(M, &keepAllEntries);
         m_filteredMatrix.compress();
     }
 
@@ -236,6 +252,12 @@ void CUDASparseCholeskySolver<TMatrix,TVector>:: invert(Matrix& M)
     {
         sofa::helper::ScopedAdvancedTimer compareMatrixShapeTimer("compareMatrixShape");
         notSameShape = compareMatrixShape(rows , host_ColsInd, host_RowPtr, previous_RowPtr.size()-1,  previous_ColsInd.data(), previous_RowPtr.data() );
+    }
+
+    std::unique_lock gpuLock(SofaCUDALinearSolver::gpuMutex(), std::defer_lock);
+    if (d_hardware.getValue().getSelectedId() != 0)
+    {
+        gpuLock.lock();
     }
 
     // allocate memory
@@ -409,6 +431,12 @@ void CUDASparseCholeskySolver<TMatrix,TVector>::solve(Matrix& M, Vector& x, Vect
     sofa::helper::ScopedAdvancedTimer solveTimer("solve");
     int n = M.colSize()  ; // avoidable, used to prevent compilation warning
 
+    std::unique_lock gpuLock(SofaCUDALinearSolver::gpuMutex(), std::defer_lock);
+    if (d_hardware.getValue().getSelectedId() != 0)
+    {
+        gpuLock.lock();
+    }
+
     if( previous_n < n && reorder !=0 )
     {
         host_bPermuted.resize(n);
@@ -460,6 +488,109 @@ void CUDASparseCholeskySolver<TMatrix,TVector>::solve(Matrix& M, Vector& x, Vect
 
 
     previous_n = n ;
+}
+
+template<class TMatrix , class TVector>
+bool CUDASparseCholeskySolver<TMatrix,TVector>::addJMInvJtLocal(Matrix* M, ResMatrixType* result, const JMatrixType* J, SReal fact)
+{
+    SOFA_UNUSED(M);
+
+    if (!this->isComponentStateValid())
+    {
+        return true;
+    }
+
+    auto* systemMatrix = this->l_linearSystem->getSystemMatrix();
+    if (!systemMatrix)
+    {
+        msg_error() << "System matrix is not setup properly";
+        return false;
+    }
+
+    this->invertIfInvalidated(*systemMatrix);
+
+    sofa::helper::ScopedAdvancedTimer jmInvJtTimer("addJMInvJtLocal");
+
+    m_jmInvJt.setJ(*J);
+    const std::size_t nbRHS = m_jmInvJt.nbRHS();
+    if (nbRHS == 0)
+    {
+        return true;
+    }
+
+    const std::size_t n = rows;
+
+    // The factorization is of the permuted matrix PAP^t: the right-hand sides are written,
+    // and the solutions are read, directly in the permuted ordering
+    const int* colMap = nullptr;
+    if (reorder != 0)
+    {
+        sofacudalinearsolver::invertPermutation(host_perm, m_inversePerm);
+        colMap = m_inversePerm.data();
+    }
+
+    const bool onGPU = d_hardware.getValue().getSelectedId() != 0;
+    const std::size_t chunk = sofacudalinearsolver::JMInvJtMultiRHS<Real>::chunkSize(n, nbRHS);
+
+    Real* hostB = m_hostRHS.reserve(n * chunk);
+    Real* hostX = m_hostSolution.reserve(n * chunk);
+    Real* deviceB = onGPU ? m_deviceRHS.reserve(n * chunk) : nullptr;
+    Real* deviceX = onGPU ? m_deviceSolution.reserve(n * chunk) : nullptr;
+
+    for (std::size_t begin = 0; begin < nbRHS; begin += chunk)
+    {
+        const std::size_t end = std::min(begin + chunk, nbRHS);
+        const std::size_t nrhs = end - begin;
+
+        {
+            sofa::helper::ScopedAdvancedTimer fillTimer("fillRHS");
+            m_jmInvJt.fillRHS(begin, end, n, hostB, colMap);
+        }
+
+        if (onGPU)
+        {
+            sofa::helper::ScopedAdvancedTimer solveTimer("multiRHSSolve");
+            std::lock_guard gpuLock(SofaCUDALinearSolver::gpuMutex());
+            checkCudaErrors(cudaMemcpyAsync(deviceB, hostB, sizeof(Real) * n * nrhs, cudaMemcpyHostToDevice, stream));
+            // cusolverSp solves a single right-hand side per call: the solves are queued on the
+            // stream without synchronization in between
+            for (std::size_t k = 0; k < nrhs; ++k)
+            {
+                if constexpr (std::is_same_v<Real, double>)
+                {
+                    checksolver(cusolverSpDcsrcholSolve(handle, n, deviceB + k * n, deviceX + k * n, device_info, device_workBuffer));
+                }
+                else
+                {
+                    checksolver(cusolverSpScsrcholSolve(handle, n, deviceB + k * n, deviceX + k * n, device_info, device_workBuffer));
+                }
+            }
+            checkCudaErrors(cudaMemcpyAsync(hostX, deviceX, sizeof(Real) * n * nrhs, cudaMemcpyDeviceToHost, stream));
+            checkCudaErrors(cudaStreamSynchronize(stream));
+        }
+        else
+        {
+            sofa::helper::ScopedAdvancedTimer solveTimer("multiRHSSolve");
+            for (std::size_t k = 0; k < nrhs; ++k)
+            {
+                if constexpr (std::is_same_v<Real, double>)
+                {
+                    checksolver(cusolverSpDcsrcholSolveHost(handle, n, hostB + k * n, hostX + k * n, host_info, host_workBuffer.data()));
+                }
+                else
+                {
+                    checksolver(cusolverSpScsrcholSolveHost(handle, n, hostB + k * n, hostX + k * n, host_info, host_workBuffer.data()));
+                }
+            }
+        }
+
+        {
+            sofa::helper::ScopedAdvancedTimer accumulateTimer("accumulateJX");
+            m_jmInvJt.accumulate(begin, end, n, hostX, colMap, result, fact);
+        }
+    }
+
+    return true;
 }
 
 inline bool compareMatrixShape(const int s_M,const int * M_colind,const int * M_rowptr,const int s_P,const int * P_colind,const int * P_rowptr)

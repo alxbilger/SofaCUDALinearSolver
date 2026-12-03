@@ -28,6 +28,7 @@
 #include <sofa/component/linearsolver/iterative/MatrixLinearSolver.h>
 #include <sofa/simulation/MechanicalVisitor.h>
 #include <sofa/helper/OptionsGroup.h>
+#include <SofaCUDALinearSolver/JMInvJtMultiRHS.h>
 
 // cuDSS for GPU path (modern high-performance sparse direct solver)
 #include <cudss.h>
@@ -50,10 +51,15 @@ public:
     typedef TVector Vector;
     typedef typename Matrix::Real Real;
     typedef sofa::component::linearsolver::MatrixLinearSolver<TMatrix,TVector> Inherit;
+    using JMatrixType = typename Inherit::JMatrixType;
+    using ResMatrixType = typename Inherit::ResMatrixType;
 
     void init() override;
     void solve (Matrix& M, Vector& x, Vector& b) override;
     void invert(Matrix& M) override;
+
+    /// result += fact * J * A^-1 * J^T, solving all the non-empty rows of J as a batch of right-hand sides
+    bool addJMInvJtLocal(Matrix* M, ResMatrixType* result, const JMatrixType* J, SReal fact) override;
 
 private:
 
@@ -134,7 +140,22 @@ private:
     void invertCPU();
     void solveCPU(int n, Real* b_host, Real* x_host);
 
+    // Multi right-hand side solve of the column-major n x nrhs blocks (permuted ordering on the CPU path)
+    void solveMultiRHSGPU(std::size_t n, std::size_t nrhs, const Real* B_host, Real* X_host);
+    void solveMultiRHSCPU(std::size_t n, std::size_t nrhs, Real* B_host, Real* X_host);
+
     sofa::linearalgebra::CompressedRowSparseMatrix<Real> m_filteredMatrix;
+
+    /// Filter keeping all the entries of a matrix, so that the pattern only depends on the block pattern
+    static bool keepAllEntries(sofa::SignedIndex, sofa::SignedIndex, Real&, const Real) { return true; }
+
+    // Multi right-hand side solves for addJMInvJtLocal
+    sofacudalinearsolver::JMInvJtMultiRHS<Real> m_jmInvJt;
+    sofa::type::vector<int> m_inversePerm;
+    sofacudalinearsolver::PinnedHostBuffer<Real> m_hostRHS;
+    sofacudalinearsolver::PinnedHostBuffer<Real> m_hostSolution;
+    sofacudalinearsolver::DeviceBuffer<Real> m_deviceRHS;
+    sofacudalinearsolver::DeviceBuffer<Real> m_deviceSolution;
 
 };
 

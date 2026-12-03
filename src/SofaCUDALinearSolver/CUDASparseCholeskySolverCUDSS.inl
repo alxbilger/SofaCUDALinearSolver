@@ -200,6 +200,12 @@ void CUDASparseCholeskySolverCUDSS<TMatrix,TVector>::init()
         initCuDSS();
         warmUpCuDSS();
     }
+
+    if (this->d_parallelInverseProduct.getValue())
+    {
+        msg_warning() << "parallelInverseProduct is ignored: the product J*A^-1*J^T is computed "
+                         "by solving all the right-hand sides as a batch";
+    }
 }
 
 template<class TMatrix, class TVector>
@@ -208,6 +214,8 @@ void CUDASparseCholeskySolverCUDSS<TMatrix,TVector>::warmUpCuDSS()
     // Run analysis, factorization and solve on a tiny SPD system, so that one-time costs
     // (lazy loading of CUDA modules, cuDSS internal setup) are paid at init and not
     // during the first time step. Uses a temporary cudssData so the real one is untouched.
+    std::lock_guard gpuLock(SofaCUDALinearSolver::gpuMutex());
+
     constexpr int n = 8;
     constexpr int nnzTiny = 3 * n - 2;
 
@@ -317,6 +325,17 @@ void CUDASparseCholeskySolverCUDSS<TMatrix,TVector>::cleanupCuDSS()
 template<class TMatrix, class TVector>
 void CUDASparseCholeskySolverCUDSS<TMatrix,TVector>::invertGPU()
 {
+    // The cuDSS analysis phase is synchronous and must not run concurrently with other cuDSS work
+    // (running it concurrently from several solvers was observed to hang). Device (re)allocations
+    // also synchronize the device. Both only happen when the shape changes: in that case, the work
+    // is serialized with the other solvers. Otherwise, the factorization is asynchronous on the
+    // solver's own stream and can run concurrently with the other solvers.
+    std::unique_lock gpuLock(SofaCUDALinearSolver::gpuMutex(), std::defer_lock);
+    if (notSameShape || previous_n < rows || previous_nnz < nnz || !cudssInitialized)
+    {
+        gpuLock.lock();
+    }
+
     initCuDSS();
 
     // Allocate/reallocate device memory if needed
@@ -418,6 +437,8 @@ void CUDASparseCholeskySolverCUDSS<TMatrix,TVector>::invertGPU()
 template<class TMatrix, class TVector>
 void CUDASparseCholeskySolverCUDSS<TMatrix,TVector>::solveGPU(int n, Real* b_host, Real* x_host)
 {
+    // Asynchronous on the solver's own stream: can run concurrently with the other solvers
+
     // Copy RHS to device
     {
         sofa::helper::ScopedAdvancedTimer copyTimer("copyRHSToDevice");
@@ -648,10 +669,14 @@ void CUDASparseCholeskySolverCUDSS<TMatrix,TVector>::invert(Matrix& M)
 {
     sofa::helper::ScopedAdvancedTimer invertTimer("invert");
 
-    // Copy and compress matrix data
+    // Copy matrix data, keeping all the entries of the assembled blocks (including exact zeros).
+    // Filtering the zeros out makes the scalar pattern change whenever an entry of a block
+    // becomes zero or non-zero (e.g. corotational elements leaving their rest orientation),
+    // which triggers a new (expensive) analysis phase. With the full block pattern, the analysis
+    // is only redone when the block pattern of M changes.
     {
         sofa::helper::ScopedAdvancedTimer copyTimer("copyMatrixData");
-        m_filteredMatrix.copyNonZeros(M);
+        m_filteredMatrix.filterValues(M, &keepAllEntries);
         m_filteredMatrix.compress();
     }
 
@@ -698,6 +723,124 @@ void CUDASparseCholeskySolverCUDSS<TMatrix,TVector>::solve(Matrix& M, Vector& x,
     {
         solveGPU(n, b.ptr(), x.ptr());
     }
+}
+
+template<class TMatrix, class TVector>
+void CUDASparseCholeskySolverCUDSS<TMatrix,TVector>::solveMultiRHSGPU(std::size_t n, std::size_t nrhs, const Real* B_host, Real* X_host)
+{
+    std::lock_guard gpuLock(SofaCUDALinearSolver::gpuMutex());
+
+    Real* deviceB = m_deviceRHS.reserve(n * nrhs);
+    Real* deviceX = m_deviceSolution.reserve(n * nrhs);
+
+    checkCudaErrors(cudaMemcpyAsync(deviceB, B_host, sizeof(Real) * n * nrhs, cudaMemcpyHostToDevice, stream));
+
+    const CuDSSDataType valueType = std::is_same_v<Real, double> ? CuDSSTypeDouble : CuDSSTypeFloat;
+    cudssMatrix_t matrixB = nullptr;
+    cudssMatrix_t matrixX = nullptr;
+    checkCuDSS(cudssMatrixCreateDn(&matrixB, n, nrhs, n, deviceB, valueType, CUDSS_LAYOUT_COL_MAJOR));
+    checkCuDSS(cudssMatrixCreateDn(&matrixX, n, nrhs, n, deviceX, valueType, CUDSS_LAYOUT_COL_MAJOR));
+
+    // A single solve phase for all the right-hand sides, reusing the existing factorization
+    checkCuDSS(cudssExecute(cudssHandle, CUDSS_PHASE_SOLVE, cudssConfig, cudssData, cudssMatrixA, matrixX, matrixB));
+
+    checkCudaErrors(cudaMemcpyAsync(X_host, deviceX, sizeof(Real) * n * nrhs, cudaMemcpyDeviceToHost, stream));
+    checkCudaErrors(cudaStreamSynchronize(stream));
+
+    cudssMatrixDestroy(matrixB);
+    cudssMatrixDestroy(matrixX);
+}
+
+template<class TMatrix, class TVector>
+void CUDASparseCholeskySolverCUDSS<TMatrix,TVector>::solveMultiRHSCPU(std::size_t n, std::size_t nrhs, Real* B_host, Real* X_host)
+{
+    for (std::size_t k = 0; k < nrhs; ++k)
+    {
+        if constexpr (std::is_same_v<Real, double>)
+        {
+            checksolver(cusolverSpDcsrcholSolveHost(cusolverHandle, n, B_host + k * n, X_host + k * n, host_info, buffer_cpu));
+        }
+        else
+        {
+            checksolver(cusolverSpScsrcholSolveHost(cusolverHandle, n, B_host + k * n, X_host + k * n, host_info, buffer_cpu));
+        }
+    }
+}
+
+template<class TMatrix, class TVector>
+bool CUDASparseCholeskySolverCUDSS<TMatrix,TVector>::addJMInvJtLocal(Matrix* M, ResMatrixType* result, const JMatrixType* J, SReal fact)
+{
+    SOFA_UNUSED(M);
+
+    if (!this->isComponentStateValid())
+    {
+        return true;
+    }
+
+    auto* systemMatrix = this->l_linearSystem->getSystemMatrix();
+    if (!systemMatrix)
+    {
+        msg_error() << "System matrix is not setup properly";
+        return false;
+    }
+
+    this->invertIfInvalidated(*systemMatrix);
+
+    sofa::helper::ScopedAdvancedTimer jmInvJtTimer("addJMInvJtLocal");
+
+    m_jmInvJt.setJ(*J);
+    const std::size_t nbRHS = m_jmInvJt.nbRHS();
+    if (nbRHS == 0)
+    {
+        return true;
+    }
+
+    const std::size_t n = rows;
+    const bool onGPU = d_hardware.getValue().getSelectedId() != 0;
+
+    // On the CPU path, the factorization is of the permuted matrix PAP^t: the right-hand sides
+    // are written, and the solutions are read, directly in the permuted ordering.
+    // On the GPU path, cuDSS handles the reordering internally.
+    const int* colMap = nullptr;
+    if (!onGPU && reorder != 0)
+    {
+        sofacudalinearsolver::invertPermutation(host_perm, m_inversePerm);
+        colMap = m_inversePerm.data();
+    }
+
+    const std::size_t chunk = sofacudalinearsolver::JMInvJtMultiRHS<Real>::chunkSize(n, nbRHS);
+    Real* hostB = m_hostRHS.reserve(n * chunk);
+    Real* hostX = m_hostSolution.reserve(n * chunk);
+
+    for (std::size_t begin = 0; begin < nbRHS; begin += chunk)
+    {
+        const std::size_t end = std::min(begin + chunk, nbRHS);
+        const std::size_t nrhs = end - begin;
+
+        {
+            sofa::helper::ScopedAdvancedTimer fillTimer("fillRHS");
+            m_jmInvJt.fillRHS(begin, end, n, hostB, colMap);
+        }
+
+        {
+            sofa::helper::ScopedAdvancedTimer solveTimer("multiRHSSolve");
+            if (onGPU)
+            {
+                solveMultiRHSGPU(n, nrhs, hostB, hostX);
+            }
+            else
+            {
+                solveMultiRHSCPU(n, nrhs, hostB, hostX);
+            }
+        }
+
+        {
+            sofa::helper::ScopedAdvancedTimer accumulateTimer("accumulateJX");
+            m_jmInvJt.accumulate(begin, end, n, hostX, colMap, result, fact);
+        }
+    }
+
+    return true;
 }
 
 inline bool compareMatrixShape(const int s_M, const int* M_colind, const int* M_rowptr,
